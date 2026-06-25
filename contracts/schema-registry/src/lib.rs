@@ -70,6 +70,60 @@ fn delegate_key(schema_id: &BytesN<32>) -> (Symbol, BytesN<32>) {
     (Symbol::new(&schema_id.env(), "delegates"), schema_id.clone())
 }
 
+fn schema_ids_key(env: &Env) -> Symbol {
+    Symbol::new(env, "schema_ids")
+}
+
+fn authority_index_key(authority: &Address) -> (Symbol, Address) {
+    (Symbol::new(&authority.env(), "auth_idx"), authority.clone())
+}
+
+fn soroban_string_to_str<'a>(
+    s: &SorobanString,
+    buf: &'a mut [u8; MAX_FIELD_DEFS_STR_LEN],
+) -> Result<&'a str, SchemaError> {
+    let len = s.len() as usize;
+    if len > MAX_FIELD_DEFS_STR_LEN {
+        return Err(SchemaError::FieldDefsTooLong);
+    }
+    s.copy_into_slice(&mut buf[..len]);
+    core::str::from_utf8(&buf[..len]).map_err(|_| SchemaError::InvalidFieldDefs)
+}
+
+fn parse_error(e: SchemaParseError) -> SchemaError {
+    match e {
+        SchemaParseError::Empty => SchemaError::EmptyFieldDefs,
+        SchemaParseError::TooManyFields => SchemaError::TooManyFields,
+        SchemaParseError::FieldNameEmpty
+        | SchemaParseError::FieldNameTooLong
+        | SchemaParseError::InvalidFieldName => SchemaError::InvalidFieldName,
+        SchemaParseError::DuplicateFieldName => SchemaError::DuplicateFieldName,
+        SchemaParseError::InvalidFieldType => SchemaError::InvalidFieldType,
+        SchemaParseError::DefsTooLong => SchemaError::FieldDefsTooLong,
+        SchemaParseError::MalformedSegment => SchemaError::MalformedFieldSegment,
+    }
+}
+
+pub fn derive_schema_id(
+    env: &Env,
+    authority_key: &BytesN<32>,
+    name: &SorobanString,
+    version: u32,
+    canonical_field_defs: &[u8],
+) -> BytesN<32> {
+    let mut name_buf = [0u8; MAX_FIELD_DEFS_STR_LEN];
+    let name_len = name.len() as usize;
+    name.copy_into_slice(&mut name_buf[..name_len]);
+    let name_str = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("");
+    let id = core_derive_schema_id(
+        &authority_key.to_array(),
+        name_str,
+        version,
+        canonical_field_defs,
+    );
+    BytesN::from_array(env, &id)
+}
+
 fn is_schema_active(env: &Env, schema: &Schema) -> bool {
     !schema.deprecated
         && (schema.schema_expiry_ledger == 0 || schema.schema_expiry_ledger > env.ledger().sequence())
@@ -180,6 +234,16 @@ impl SchemaRegistry {
             .unwrap_or_else(|| Vec::new(&env));
         schema_ids.push_back(schema_id.clone());
         env.storage().persistent().set(&ids_key, &schema_ids);
+
+        // Maintain per-authority index for list_schemas_by_authority.
+        let auth_key = authority_index_key(&authority);
+        let mut auth_ids: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&auth_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        auth_ids.push_back(schema_id.clone());
+        env.storage().persistent().set(&auth_key, &auth_ids);
 
         env.events().publish(
             (Symbol::new(&env, "SchemaRegistered"), EVENT_VERSION),
@@ -304,6 +368,45 @@ impl SchemaRegistry {
             .get(&schema_key(&schema_id))
             .expect("schema")
     }
+
+    /// Return a paginated slice of delegates for `schema_id` (issue #168).
+    /// `offset` is the index of the first element to return; `limit` caps the count.
+    /// Returns an empty Vec when no delegates exist.
+    pub fn get_delegates(env: Env, schema_id: BytesN<32>, offset: u32, limit: u32) -> Vec<Address> {
+        let delegates: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&delegate_key(&schema_id))
+            .unwrap_or_else(|| Vec::new(&env));
+        let len = delegates.len();
+        let start = offset.min(len);
+        let end = (start + limit).min(len);
+        let mut page = Vec::new(&env);
+        for i in start..end {
+            page.push_back(delegates.get(i).unwrap());
+        }
+        page
+    }
+
+    /// Return a paginated slice of schema IDs registered by `authority` (issue #169).
+    /// Backed by a per-authority index maintained on every `register_schema` call.
+    /// `offset` is the index of the first element to return; `limit` caps the count.
+    /// Bounded to stay within Soroban instance limits — callers should use page sizes ≤ 50.
+    pub fn list_schemas_by_authority(env: Env, authority: Address, offset: u32, limit: u32) -> Vec<BytesN<32>> {
+        let auth_ids: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&authority_index_key(&authority))
+            .unwrap_or_else(|| Vec::new(&env));
+        let len = auth_ids.len();
+        let start = offset.min(len);
+        let end = (start + limit).min(len);
+        let mut page = Vec::new(&env);
+        for i in start..end {
+            page.push_back(auth_ids.get(i).unwrap());
+        }
+        page
+    }
 }
 
 // =============================================================================
@@ -319,6 +422,9 @@ impl SchemaRegistry {
 
 #[cfg(test)]
 mod property_tests {
+    extern crate std;
+    #[allow(unused_imports)]
+    use std::{format, vec, string::String as StdString, vec::Vec as StdVec};
     use super::*;
     use soroban_sdk::{
         testutils::{Address as _, Ledger},
@@ -568,8 +674,8 @@ mod property_tests {
 
         // 17 fields (MAX_FIELDS + 1) → TooManyFields
         let many_fields = (0..17u8)
-            .map(|i| format!("u32 f{}", i))
-            .collect::<Vec<_>>()
+            .map(|i| std::format!("u32 f{}", i))
+            .collect::<StdVec<_>>()
             .join(", ");
         let many_id = schema_id_for(&env, "ManyFields", &many_fields, 1);
         let result = client.try_register_schema(
@@ -636,6 +742,17 @@ mod property_tests {
 mod test {
     use super::*;
     use soroban_sdk::{testutils::{Address as _, Ledger}, Address, Env};
+    use opaque_schema_core::parse_field_definitions;
+
+    fn authority_key(env: &Env) -> BytesN<32> {
+        BytesN::from_array(env, &[0x2au8; 32])
+    }
+
+    fn schema_id_for(env: &Env, name: &str, field_defs: &str, version: u32) -> BytesN<32> {
+        let fields = parse_field_definitions(field_defs).unwrap();
+        let canonical = encode_canonical_field_defs(&fields);
+        derive_schema_id(env, &authority_key(env), &SorobanString::from_str(env, name), version, &canonical)
+    }
 
     fn register(
         env: &Env,
@@ -900,5 +1017,209 @@ mod test {
             schema.field_definitions,
             SorobanString::from_str(&env, "bool active,string label")
         );
+    }
+
+    // Helper: register a schema with arbitrary name/field_defs (computes ID internally).
+    fn register_named(
+        env: &Env,
+        client: &SchemaRegistryClient,
+        authority: &Address,
+        name: &str,
+        field_defs: &str,
+    ) -> BytesN<32> {
+        let schema_id = schema_id_for(env, name, field_defs, 1);
+        client.register_schema(
+            authority,
+            &authority_key(env),
+            &schema_id,
+            &SorobanString::from_str(env, name),
+            &SorobanString::from_str(env, field_defs),
+            &true,
+            &1u32,
+            &None,
+            &0u32,
+        );
+        schema_id
+    }
+
+    // ── Issue #168: get_delegates read API ───────────────────────────────────
+
+    #[test]
+    fn get_delegates_empty_when_none() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, SchemaRegistry);
+        let client = SchemaRegistryClient::new(&env, &contract_id);
+        let authority = Address::generate(&env);
+        let schema_id = register_named(&env, &client, &authority, "DelegTest", "string f");
+
+        let page = client.get_delegates(&schema_id, &0u32, &10u32);
+        assert_eq!(page.len(), 0);
+    }
+
+    #[test]
+    fn get_delegates_returns_added_delegates() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, SchemaRegistry);
+        let client = SchemaRegistryClient::new(&env, &contract_id);
+        let authority = Address::generate(&env);
+        let d1 = Address::generate(&env);
+        let d2 = Address::generate(&env);
+        let d3 = Address::generate(&env);
+        let schema_id = register_named(&env, &client, &authority, "DelegTest2", "string f");
+
+        client.add_delegate(&authority, &schema_id, &d1);
+        client.add_delegate(&authority, &schema_id, &d2);
+        client.add_delegate(&authority, &schema_id, &d3);
+
+        let page = client.get_delegates(&schema_id, &0u32, &10u32);
+        assert_eq!(page.len(), 3);
+        assert_eq!(page.get(0).unwrap(), d1);
+        assert_eq!(page.get(1).unwrap(), d2);
+        assert_eq!(page.get(2).unwrap(), d3);
+    }
+
+    #[test]
+    fn get_delegates_pagination() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, SchemaRegistry);
+        let client = SchemaRegistryClient::new(&env, &contract_id);
+        let authority = Address::generate(&env);
+        let schema_id = register_named(&env, &client, &authority, "DelegPage", "string f");
+
+        let d0 = Address::generate(&env);
+        let d1 = Address::generate(&env);
+        let d2 = Address::generate(&env);
+        let d3 = Address::generate(&env);
+        let d4 = Address::generate(&env);
+        for d in [&d0, &d1, &d2, &d3, &d4] {
+            client.add_delegate(&authority, &schema_id, d);
+        }
+
+        let page0 = client.get_delegates(&schema_id, &0u32, &3u32);
+        assert_eq!(page0.len(), 3);
+
+        let page1 = client.get_delegates(&schema_id, &3u32, &3u32);
+        assert_eq!(page1.len(), 2);
+
+        let empty = client.get_delegates(&schema_id, &10u32, &5u32);
+        assert_eq!(empty.len(), 0);
+    }
+
+    #[test]
+    fn get_delegates_updates_after_remove() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, SchemaRegistry);
+        let client = SchemaRegistryClient::new(&env, &contract_id);
+        let authority = Address::generate(&env);
+        let d1 = Address::generate(&env);
+        let d2 = Address::generate(&env);
+        let schema_id = register_named(&env, &client, &authority, "DelegRemove", "string f");
+
+        client.add_delegate(&authority, &schema_id, &d1);
+        client.add_delegate(&authority, &schema_id, &d2);
+        client.remove_delegate(&authority, &schema_id, &d1);
+
+        let page = client.get_delegates(&schema_id, &0u32, &10u32);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page.get(0).unwrap(), d2);
+    }
+
+    // ── Issue #169: list_schemas_by_authority read API ───────────────────────
+
+    #[test]
+    fn list_schemas_by_authority_empty_for_new_authority() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, SchemaRegistry);
+        let client = SchemaRegistryClient::new(&env, &contract_id);
+        let stranger = Address::generate(&env);
+
+        let page = client.list_schemas_by_authority(&stranger, &0u32, &10u32);
+        assert_eq!(page.len(), 0);
+    }
+
+    #[test]
+    fn list_schemas_by_authority_returns_registered_schemas() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, SchemaRegistry);
+        let client = SchemaRegistryClient::new(&env, &contract_id);
+        let authority = Address::generate(&env);
+        let other = Address::generate(&env);
+
+        let id1 = schema_id_for(&env, "AuthList1", "string f", 1);
+        let id2 = schema_id_for(&env, "AuthList2", "u32 n", 1);
+        let id_other = schema_id_for(&env, "OtherSchema", "bool b", 1);
+
+        // Register two schemas under authority, one under other
+        client.register_schema(
+            &authority, &authority_key(&env), &id1,
+            &SorobanString::from_str(&env, "AuthList1"),
+            &SorobanString::from_str(&env, "string f"),
+            &true, &1u32, &None, &0u32,
+        );
+        client.register_schema(
+            &authority, &authority_key(&env), &id2,
+            &SorobanString::from_str(&env, "AuthList2"),
+            &SorobanString::from_str(&env, "u32 n"),
+            &true, &1u32, &None, &0u32,
+        );
+        client.register_schema(
+            &other, &authority_key(&env), &id_other,
+            &SorobanString::from_str(&env, "OtherSchema"),
+            &SorobanString::from_str(&env, "bool b"),
+            &true, &1u32, &None, &0u32,
+        );
+
+        let authority_page = client.list_schemas_by_authority(&authority, &0u32, &10u32);
+        assert_eq!(authority_page.len(), 2);
+        assert_eq!(authority_page.get(0).unwrap(), id1);
+        assert_eq!(authority_page.get(1).unwrap(), id2);
+
+        let other_page = client.list_schemas_by_authority(&other, &0u32, &10u32);
+        assert_eq!(other_page.len(), 1);
+        assert_eq!(other_page.get(0).unwrap(), id_other);
+    }
+
+    #[test]
+    fn list_schemas_by_authority_pagination() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, SchemaRegistry);
+        let client = SchemaRegistryClient::new(&env, &contract_id);
+        let authority = Address::generate(&env);
+
+        let id1 = schema_id_for(&env, "AuthPg1", "string a", 1);
+        let id2 = schema_id_for(&env, "AuthPg2", "string b", 1);
+        let id3 = schema_id_for(&env, "AuthPg3", "string c", 1);
+
+        for (id, name, fd) in [
+            (id1.clone(), "AuthPg1", "string a"),
+            (id2.clone(), "AuthPg2", "string b"),
+            (id3.clone(), "AuthPg3", "string c"),
+        ] {
+            client.register_schema(
+                &authority, &authority_key(&env), &id,
+                &SorobanString::from_str(&env, name),
+                &SorobanString::from_str(&env, fd),
+                &true, &1u32, &None, &0u32,
+            );
+        }
+
+        let page0 = client.list_schemas_by_authority(&authority, &0u32, &2u32);
+        assert_eq!(page0.len(), 2);
+        assert_eq!(page0.get(0).unwrap(), id1);
+        assert_eq!(page0.get(1).unwrap(), id2);
+
+        let page1 = client.list_schemas_by_authority(&authority, &2u32, &2u32);
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page1.get(0).unwrap(), id3);
+
+        let empty = client.list_schemas_by_authority(&authority, &10u32, &5u32);
+        assert_eq!(empty.len(), 0);
     }
 }

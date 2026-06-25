@@ -73,6 +73,7 @@ pub enum ReputationError {
     AlreadyInitialized = 5,
     AttestationExpired = 6,
     InvalidDatasetHash = 7,
+    ContractFrozen = 8,
 }
 
 fn root_key(root: &BytesN<32>) -> (Symbol, BytesN<32>) {
@@ -91,6 +92,14 @@ fn nullifier_key(n: &BytesN<32>) -> (Symbol, BytesN<32>) {
 
 fn history_key(env: &Env) -> Symbol {
     Symbol::new(env, "root_history")
+}
+
+fn frozen_key(env: &Env) -> Symbol {
+    Symbol::new(env, "frozen")
+}
+
+fn last_root_update_key(env: &Env) -> Symbol {
+    Symbol::new(env, "last_root_upd")
 }
 
 #[contractimpl]
@@ -151,6 +160,43 @@ impl ReputationVerifier {
         page
     }
 
+    /// Check whether the contract is currently frozen (admin-only operation blocked).
+    pub fn is_frozen(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&frozen_key(&env))
+            .unwrap_or(false)
+    }
+
+    /// Freeze or unfreeze the contract. Only the admin may call this.
+    /// When frozen, `update_merkle_root` is blocked to prevent stale-root attacks.
+    pub fn set_frozen(env: Env, admin: Address, frozen: bool) -> Result<(), ReputationError> {
+        admin.require_auth();
+        let config: VerifierConfig = env
+            .storage()
+            .instance()
+            .get(&Symbol::new(&env, "config"))
+            .expect("config");
+        if config.admin != admin {
+            return Err(ReputationError::Unauthorized);
+        }
+        env.storage().instance().set(&frozen_key(&env), &frozen);
+        env.events().publish(
+            (Symbol::new(&env, "FreezeStatusChanged"), EVENT_VERSION),
+            (frozen, admin),
+        );
+        Ok(())
+    }
+
+    /// Return the ledger sequence of the most recent `update_merkle_root` call,
+    /// or 0 if no root has been published yet. Used by `useFreezeStatus`.
+    pub fn last_root_update(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&last_root_update_key(&env))
+            .unwrap_or(0u32)
+    }
+
     pub fn update_merkle_root(env: Env, admin: Address, root: BytesN<32>, dataset_hash: BytesN<32>) -> Result<(), ReputationError> {
         admin.require_auth();
         let config: VerifierConfig = env
@@ -160,6 +206,9 @@ impl ReputationVerifier {
             .expect("config");
         if config.admin != admin {
             return Err(ReputationError::Unauthorized);
+        }
+        if env.storage().instance().get(&frozen_key(&env)).unwrap_or(false) {
+            return Err(ReputationError::ContractFrozen);
         }
         let ledger = env.ledger().sequence();
         env.storage().persistent().set(
@@ -180,6 +229,7 @@ impl ReputationVerifier {
         }
         history.push_back(root.clone());
         env.storage().instance().set(&history_key(&env), &history);
+        env.storage().instance().set(&last_root_update_key(&env), &ledger);
 
         env.events().publish(
             (Symbol::new(&env, "MerkleRootPublished"), EVENT_VERSION),
@@ -841,5 +891,83 @@ mod test {
         // History is capped at MAX_ROOT_HISTORY (100)
         let all = client.get_root_history(&0u32, &200u32);
         assert_eq!(all.len(), 100u32);
+    }
+
+    // ── Issue #171: emergency root freeze ──────────────────────────────────
+
+    #[test]
+    fn test_is_frozen_defaults_to_false() {
+        let (env, admin, _, client) = setup();
+        let verifier = Address::generate(&env);
+        client.initialize(&admin, &verifier);
+        assert!(!client.is_frozen());
+    }
+
+    #[test]
+    fn test_set_frozen_by_admin_succeeds() {
+        let (env, admin, _, client, _) = setup_with_mock();
+        client.set_frozen(&admin, &true);
+        assert!(client.is_frozen());
+        client.set_frozen(&admin, &false);
+        assert!(!client.is_frozen());
+    }
+
+    #[test]
+    fn test_set_frozen_unauthorized_rejected() {
+        let (env, _, _, client, _) = setup_with_mock();
+        let stranger = Address::generate(&env);
+        let result = client.try_set_frozen(&stranger, &true);
+        assert_eq!(result, Err(Ok(ReputationError::Unauthorized)));
+    }
+
+    #[test]
+    fn test_update_merkle_root_blocked_when_frozen() {
+        let (env, admin, _, client, _) = setup_with_mock();
+        client.set_frozen(&admin, &true);
+        let root = BytesN::from_array(&env, &[0xABu8; 32]);
+        let result = client.try_update_merkle_root(&admin, &root, &root);
+        assert_eq!(result, Err(Ok(ReputationError::ContractFrozen)));
+    }
+
+    #[test]
+    fn test_update_merkle_root_succeeds_after_unfreeze() {
+        let (env, admin, _, client, _) = setup_with_mock();
+        client.set_frozen(&admin, &true);
+        client.set_frozen(&admin, &false);
+        let root = BytesN::from_array(&env, &[0xCDu8; 32]);
+        client.update_merkle_root(&admin, &root, &root);
+        let latest = client.get_latest_root();
+        assert_eq!(latest, root);
+    }
+
+    #[test]
+    fn test_last_root_update_is_zero_before_any_publish() {
+        let (env, admin, _, client) = setup();
+        let verifier = Address::generate(&env);
+        client.initialize(&admin, &verifier);
+        assert_eq!(client.last_root_update(), 0u32);
+    }
+
+    #[test]
+    fn test_last_root_update_reflects_ledger_after_publish() {
+        let (env, admin, _, client, _) = setup_with_mock();
+        env.ledger().set_sequence_number(42);
+        let root = BytesN::from_array(&env, &[0xEFu8; 32]);
+        client.update_merkle_root(&admin, &root, &root);
+        assert_eq!(client.last_root_update(), 42u32);
+    }
+
+    #[test]
+    fn test_last_root_update_tracks_latest_publish() {
+        let (env, admin, _, client, _) = setup_with_mock();
+        env.ledger().set_sequence_number(10);
+        let root1 = BytesN::from_array(&env, &[0x11u8; 32]);
+        client.update_merkle_root(&admin, &root1, &root1);
+        assert_eq!(client.last_root_update(), 10u32);
+
+        env.ledger().set_sequence_number(99);
+        let root2 = BytesN::from_array(&env, &[0x22u8; 32]);
+        client.update_merkle_root(&admin, &root2, &root2);
+        assert_eq!(client.last_root_update(), 99u32);
     }
 }
